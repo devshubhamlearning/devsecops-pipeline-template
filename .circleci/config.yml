@@ -1,0 +1,328 @@
+version: 2.1
+
+# ── Orbs ──────────────────────────────────────────────────────────────────────
+orbs:
+  aws-cli: circleci/aws-cli@4.0
+  kubernetes: circleci/kubernetes@1.3
+
+# ── Parameters ────────────────────────────────────────────────────────────────
+parameters:
+  run-staging-deploy:
+    type: boolean
+    default: false
+  run-prod-deploy:
+    type: boolean
+    default: false
+
+# ── Executors ─────────────────────────────────────────────────────────────────
+executors:
+  default:
+    docker:
+      - image: cimg/base:stable
+    resource_class: medium
+
+  python:
+    docker:
+      - image: cimg/python:3.11
+    resource_class: medium
+
+# ── Commands (reusable steps) ─────────────────────────────────────────────────
+commands:
+  setup-aws:
+    description: Configure AWS credentials and ECR login
+    steps:
+      - aws-cli/setup:
+          aws_access_key_id: AWS_ACCESS_KEY_ID
+          aws_secret_access_key: AWS_SECRET_ACCESS_KEY
+          region: AWS_REGION
+      - run:
+          name: ECR login
+          command: |
+            aws ecr get-login-password --region $AWS_REGION | \
+              docker login --username AWS --password-stdin $ECR_REGISTRY
+
+  setup-kubectl:
+    description: Configure kubectl for EKS
+    steps:
+      - kubernetes/install-kubectl
+      - run:
+          name: Configure kubectl
+          command: |
+            aws eks update-kubeconfig \
+              --region $AWS_REGION \
+              --name $EKS_CLUSTER_NAME
+
+  install-helm:
+    description: Install Helm
+    steps:
+      - run:
+          name: Install Helm
+          command: |
+            curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+  smoke-test:
+    description: Run smoke tests against deployed service
+    parameters:
+      environment:
+        type: string
+    steps:
+      - run:
+          name: Smoke test - << parameters.environment >>
+          command: |
+            ./scripts/smoke-test.sh << parameters.environment >>
+          no_output_timeout: 5m
+
+# ── Jobs ──────────────────────────────────────────────────────────────────────
+jobs:
+
+  # ── 1. Build & Unit Test ────────────────────────────────────────────────────
+  build-and-test:
+    executor: default
+    steps:
+      - checkout
+      - setup_remote_docker:
+          docker_layer_caching: true
+      - run:
+          name: Build Docker image
+          command: |
+            docker build \
+              --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+              --build-arg GIT_COMMIT=$CIRCLE_SHA1 \
+              -t $APP_NAME:$CIRCLE_SHA1 .
+      - run:
+          name: Run unit tests inside container
+          command: |
+            docker run --rm \
+              -e NODE_ENV=test \
+              $APP_NAME:$CIRCLE_SHA1 \
+              npm test
+      - run:
+          name: Save image to workspace
+          command: |
+            mkdir -p /tmp/docker
+            docker save $APP_NAME:$CIRCLE_SHA1 | gzip > /tmp/docker/image.tar.gz
+      - persist_to_workspace:
+          root: /tmp
+          paths:
+            - docker
+
+  # ── 2. Static Analysis (SAST) ───────────────────────────────────────────────
+  sast-scan:
+    executor: default
+    steps:
+      - checkout
+      - run:
+          name: SonarQube SAST scan
+          command: |
+            docker run --rm \
+              -e SONAR_HOST_URL=$SONAR_HOST_URL \
+              -e SONAR_TOKEN=$SONAR_TOKEN \
+              -v $(pwd):/usr/src \
+              sonarsource/sonar-scanner-cli \
+              sonar-scanner \
+                -Dsonar.projectKey=$APP_NAME \
+                -Dsonar.sources=. \
+                -Dsonar.host.url=$SONAR_HOST_URL \
+                -Dsonar.login=$SONAR_TOKEN \
+                -Dsonar.qualitygate.wait=true
+      - run:
+          name: Check SonarQube Quality Gate
+          command: |
+            STATUS=$(curl -s -u $SONAR_TOKEN: \
+              "$SONAR_HOST_URL/api/qualitygates/project_status?projectKey=$APP_NAME" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin)['projectStatus']['status'])")
+            echo "Quality Gate status: $STATUS"
+            if [ "$STATUS" != "OK" ]; then
+              echo "Quality Gate FAILED — blocking deployment"
+              exit 1
+            fi
+
+  # ── 3. Push to ECR ──────────────────────────────────────────────────────────
+  push-to-ecr:
+    executor: default
+    steps:
+      - checkout
+      - setup_remote_docker:
+          docker_layer_caching: true
+      - attach_workspace:
+          at: /tmp
+      - setup-aws
+      - run:
+          name: Load image from workspace
+          command: |
+            docker load < /tmp/docker/image.tar.gz
+      - run:
+          name: Tag and push to ECR
+          command: |
+            IMAGE_URI="$ECR_REGISTRY/$APP_NAME"
+            docker tag $APP_NAME:$CIRCLE_SHA1 $IMAGE_URI:$CIRCLE_SHA1
+            docker tag $APP_NAME:$CIRCLE_SHA1 $IMAGE_URI:latest
+            docker push $IMAGE_URI:$CIRCLE_SHA1
+            docker push $IMAGE_URI:latest
+            echo "export IMAGE_URI=$IMAGE_URI:$CIRCLE_SHA1" >> $BASH_ENV
+
+  # ── 4. DAST Security Scan ───────────────────────────────────────────────────
+  dast-scan:
+    executor: default
+    steps:
+      - checkout
+      - setup_remote_docker
+      - run:
+          name: Start application for scanning
+          command: |
+            docker run -d \
+              --name app \
+              --network host \
+              -e NODE_ENV=staging \
+              $ECR_REGISTRY/$APP_NAME:$CIRCLE_SHA1
+            sleep 10
+      - run:
+          name: OWASP ZAP DAST scan
+          command: |
+            mkdir -p /tmp/zap-reports
+            docker run --rm \
+              --network host \
+              -v /tmp/zap-reports:/zap/wrk:rw \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-baseline.py \
+                -t http://localhost:3000 \
+                -r zap-report.html \
+                -J zap-report.json \
+                -l WARN \
+                -I
+      - run:
+          name: Check ZAP results — fail on HIGH severity
+          command: |
+            ./scripts/zap-check.sh /tmp/zap-reports/zap-report.json
+      - store_artifacts:
+          path: /tmp/zap-reports
+          destination: zap-security-reports
+
+  # ── 5. Deploy to Staging ────────────────────────────────────────────────────
+  deploy-staging:
+    executor: default
+    steps:
+      - checkout
+      - setup-aws
+      - setup-kubectl
+      - install-helm
+      - run:
+          name: Deploy to staging via Helm
+          command: |
+            ./scripts/deploy.sh staging $CIRCLE_SHA1
+      - smoke-test:
+          environment: staging
+      - run:
+          name: Notify deployment success
+          command: |
+            echo "Staging deployment successful — SHA: $CIRCLE_SHA1"
+
+  # ── 6. Manual Approval Gate ─────────────────────────────────────────────────
+  # This job is a hold — it pauses the pipeline until a human approves
+  # in the CircleCI dashboard before production deploy proceeds
+  hold-for-approval:
+    executor: default
+    steps:
+      - run:
+          name: Waiting for manual approval
+          command: echo "Pipeline paused — approve in CircleCI dashboard to deploy to production"
+
+  # ── 7. Deploy to Production ─────────────────────────────────────────────────
+  deploy-production:
+    executor: default
+    steps:
+      - checkout
+      - setup-aws
+      - setup-kubectl
+      - install-helm
+      - run:
+          name: Deploy to production via Helm (blue-green)
+          command: |
+            ./scripts/deploy.sh production $CIRCLE_SHA1
+      - smoke-test:
+          environment: production
+      - run:
+          name: Tag release in ECR
+          command: |
+            aws ecr put-image \
+              --repository-name $APP_NAME \
+              --image-tag "release-$(date +%Y%m%d)-$CIRCLE_SHA1" \
+              --image-manifest "$(aws ecr batch-get-image \
+                --repository-name $APP_NAME \
+                --image-ids imageTag=$CIRCLE_SHA1 \
+                --query 'images[0].imageManifest' --output text)"
+
+  # ── 8. Automated Rollback ───────────────────────────────────────────────────
+  rollback:
+    executor: default
+    steps:
+      - checkout
+      - setup-aws
+      - setup-kubectl
+      - install-helm
+      - run:
+          name: Rollback to previous release
+          command: |
+            ./scripts/rollback.sh $DEPLOY_ENV
+          when: on_fail
+
+# ── Workflows ─────────────────────────────────────────────────────────────────
+workflows:
+
+  # Main pipeline — runs on every push to main
+  build-test-deploy:
+    jobs:
+      - build-and-test:
+          filters:
+            branches:
+              only:
+                - main
+                - develop
+
+      - sast-scan:
+          requires:
+            - build-and-test
+
+      - push-to-ecr:
+          requires:
+            - sast-scan
+          filters:
+            branches:
+              only: main
+
+      - dast-scan:
+          requires:
+            - push-to-ecr
+
+      - deploy-staging:
+          requires:
+            - dast-scan
+          filters:
+            branches:
+              only: main
+
+      # Manual gate — pipeline pauses here until approved
+      - hold-for-approval:
+          type: approval
+          requires:
+            - deploy-staging
+
+      - deploy-production:
+          requires:
+            - hold-for-approval
+          filters:
+            branches:
+              only: main
+          post-steps:
+            - rollback
+
+  # PR pipeline — runs on every pull request (no deploy)
+  pull-request-checks:
+    jobs:
+      - build-and-test:
+          filters:
+            branches:
+              ignore: main
+      - sast-scan:
+          requires:
+            - build-and-test

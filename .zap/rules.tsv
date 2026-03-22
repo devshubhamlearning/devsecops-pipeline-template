@@ -1,0 +1,18 @@
+# ZAP scan rules configuration
+# Format: rule-id  IGNORE/WARN/FAIL  description
+#
+# Set rules to IGNORE for known false positives in your app
+# Set to FAIL to block the pipeline on specific findings
+# Set to WARN to flag but not block
+
+# Example: ignore CSP header warning for internal apps
+# 10038	IGNORE	Content Security Policy (CSP) Header Not Set
+
+# Fail pipeline on these critical findings
+10202	FAIL	Absence of Anti-CSRF Tokens
+40012	FAIL	Cross Site Scripting (Reflected)
+40014	FAIL	Cross Site Scripting (Persistent)
+40018	FAIL	SQL Injection
+40020	FAIL	SQL Injection - MySQL
+90019	FAIL	Server Side Code Injection
+90020	FAIL	Remote OS Command Injection

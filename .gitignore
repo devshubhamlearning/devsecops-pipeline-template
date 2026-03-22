@@ -1,0 +1,17 @@
+# Secrets — never commit these
+.env
+.env.*
+*.pem
+*.key
+secrets.yaml
+
+# Helm
+charts/
+*.tgz
+
+# ZAP reports
+zap-report.*
+report_html.html
+
+# Local test artifacts
+/tmp/
